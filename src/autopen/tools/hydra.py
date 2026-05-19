@@ -2,10 +2,22 @@
 
 from __future__ import annotations
 
+import os
 import time
 from typing import Any
 
+from autopen.security.args import UnsafeArgumentError, assert_file_path_safe
 from autopen.tools.base import BaseTool, RiskLevel, ToolResult
+
+
+def _looks_like_path(value: str) -> bool:
+    """A value `looks like` a file path when it contains a directory separator."""
+    return "/" in value or "\\" in value
+
+
+def _is_file_path(value: str) -> bool:
+    """Heuristic: only treat as a file path when it actually points at a readable file."""
+    return _looks_like_path(value) and os.path.isfile(value)
 
 
 class HydraTool(BaseTool):
@@ -73,13 +85,44 @@ class HydraTool(BaseTool):
         threads = params.get("threads", 4)
         stop_on_first = params.get("stop_on_first", True)
 
-        # Determine if input is a file path or literal value
-        u_flag = "-L" if "/" in usernames else "-l"
-        p_flag = "-P" if "/" in passwords else "-p"
+        # Reject obvious shell metacharacters in any LLM-supplied string.
+        try:
+            for label, val in (
+                ("target", target),
+                ("service", service),
+                ("usernames", usernames),
+                ("passwords", passwords),
+                ("http_path", http_path),
+            ):
+                if val and any(c in val for c in "`$;&|\n\r"):
+                    raise UnsafeArgumentError(f"{label} contains shell metacharacters: {val!r}")
+            # If the value clearly looks like a path (contains a slash), require
+            # that the file actually exists — otherwise hydra would silently
+            # treat e.g. "/usr/share/wordlists/rockyou.txt" as a literal -p
+            # password and run a misleading single-credential brute force.
+            for label, val in (("usernames", usernames), ("passwords", passwords)):
+                if _looks_like_path(val) and not os.path.isfile(val):
+                    raise UnsafeArgumentError(
+                        f"{label}={val!r} looks like a wordlist path but does not exist on disk"
+                    )
+            if _is_file_path(usernames):
+                assert_file_path_safe(usernames)
+            if _is_file_path(passwords):
+                assert_file_path_safe(passwords)
+        except UnsafeArgumentError as exc:
+            return ToolResult(
+                tool_name=self.name,
+                success=False,
+                output=f"hydra refused unsafe arguments: {exc}",
+                error=str(exc),
+            )
+
+        u_flag = "-L" if _is_file_path(usernames) else "-l"
+        p_flag = "-P" if _is_file_path(passwords) else "-p"
 
         cmd = [
             self.binary,
-            "-t", str(threads),
+            "-t", str(int(threads)),
             u_flag, usernames,
             p_flag, passwords,
             "-V",       # verbose: show attempt per line
