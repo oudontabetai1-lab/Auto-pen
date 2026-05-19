@@ -105,14 +105,14 @@ class TestHydraTool:
     async def test_failure_when_rc_nonzero_no_output(self):
         tool = self._make_tool()
         tool._run_command = self._mock_run(stdout="", stderr="hydra: not found", rc=127)
-        result = await tool.execute({"target": "192.168.1.1", "service": "ssh", "usernames": "admin"})
+        result = await tool.execute({"target": "192.168.1.1", "service": "ssh", "usernames": "admin", "passwords": "pass"})
         assert result.success is False
         assert "hydra failed" in result.output
 
     async def test_success_no_credentials_found(self):
         tool = self._make_tool()
         tool._run_command = self._mock_run(stdout="0 of 1 target completed", stderr="", rc=0)
-        result = await tool.execute({"target": "192.168.1.1", "service": "ssh", "usernames": "admin"})
+        result = await tool.execute({"target": "192.168.1.1", "service": "ssh", "usernames": "admin", "passwords": "pass"})
         assert result.success is True
         assert "No valid credentials" in result.output
 
@@ -120,7 +120,7 @@ class TestHydraTool:
         tool = self._make_tool()
         line = "[22][ssh] host: 192.168.1.1   login: root   password: toor"
         tool._run_command = self._mock_run(stdout=line, stderr="", rc=0)
-        result = await tool.execute({"target": "192.168.1.1", "service": "ssh", "usernames": "root"})
+        result = await tool.execute({"target": "192.168.1.1", "service": "ssh", "usernames": "root", "passwords": "pass"})
         assert result.success is True
         assert result.metadata["credentials"][0]["login"] == "root"
         assert result.metadata["credentials"][0]["password"] == "toor"
@@ -128,7 +128,7 @@ class TestHydraTool:
     async def test_rc_nonzero_with_output_still_succeeds(self):
         tool = self._make_tool()
         tool._run_command = self._mock_run(stdout="some partial output", stderr="", rc=1)
-        result = await tool.execute({"target": "192.168.1.1", "service": "ftp", "usernames": "admin"})
+        result = await tool.execute({"target": "192.168.1.1", "service": "ftp", "usernames": "admin", "passwords": "pass"})
         assert result.success is True
 
     def test_file_path_flag_for_usernames(self):

@@ -282,6 +282,18 @@ def create_app(db_url: str = "sqlite:///autopen.db", tool_config: dict | None = 
             raise HTTPException(status_code=404, detail="Session not found")
         if s.status == SessionStatus.RUNNING:
             raise HTTPException(status_code=409, detail="Session is already running")
+        # Reject terminal statuses up front. Without this, AgentLoop.run()
+        # would later attempt a forbidden status transition inside the
+        # background task — invisible to the HTTP client, who'd see a
+        # spurious "started" response.
+        if s.status in (
+            SessionStatus.COMPLETED.value,
+            SessionStatus.FAILED.value,
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail=f"Session is in terminal status '{s.status}' and cannot be re-run",
+            )
         if session_id in _running_tasks and not _running_tasks[session_id].done():
             raise HTTPException(status_code=409, detail="Session task is already active")
 

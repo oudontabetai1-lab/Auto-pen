@@ -11,11 +11,17 @@ from autopen.tools.base import BaseTool, RiskLevel, ToolResult
 
 # Allow-list of nmap flag prefixes accepted via extra_args. Anything that
 # could read/write the filesystem or execute scripts beyond stock NSE is
-# explicitly excluded.
+# explicitly excluded. Flags listed in _NMAP_VALUE_FLAGS may legitimately
+# be followed by a positional value (e.g. ``-p 1-1000``); all other flags
+# are boolean.
+_NMAP_VALUE_FLAGS = (
+    "-p", "--top-ports", "--min-rate", "--max-rate", "--max-retries",
+    "--host-timeout",
+)
 _NMAP_EXTRA_ARG_PREFIXES = (
-    "-p", "-sV", "-sS", "-sT", "-sU", "-sn", "-Pn", "-A", "-T",
-    "-O", "-n", "-R", "--top-ports", "--open", "--reason",
-    "--min-rate", "--max-rate", "--max-retries", "--host-timeout",
+    *_NMAP_VALUE_FLAGS,
+    "-sV", "-sS", "-sT", "-sU", "-sn", "-Pn", "-A", "-T",
+    "-O", "-n", "-R", "--open", "--reason",
     "--script=", "--script-args=",
 )
 
@@ -139,7 +145,11 @@ class NmapTool(BaseTool):
 
         if extra_args:
             cmd.extend(
-                split_extra_args(extra_args, allowed_prefixes=_NMAP_EXTRA_ARG_PREFIXES)
+                split_extra_args(
+                    extra_args,
+                    allowed_prefixes=_NMAP_EXTRA_ARG_PREFIXES,
+                    value_flag_prefixes=_NMAP_VALUE_FLAGS,
+                )
             )
 
         # Reject targets beginning with '-' so they can't be confused for flags.

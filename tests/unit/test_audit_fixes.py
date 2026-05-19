@@ -39,8 +39,40 @@ def test_split_extra_args_rejects_disallowed_flags():
 
 
 def test_split_extra_args_accepts_allowlisted():
-    tokens = split_extra_args("-sV --top-ports 100", allowed_prefixes=("-sV", "--top-ports"))
+    tokens = split_extra_args(
+        "-sV --top-ports 100",
+        allowed_prefixes=("-sV", "--top-ports"),
+        value_flag_prefixes=("--top-ports",),
+    )
     assert tokens == ["-sV", "--top-ports", "100"]
+
+
+def test_split_extra_args_rejects_stray_positional_after_bool_flag():
+    # Codex P1: -sV is a bool flag (no value). A positional after it must
+    # not slip past the scope guard.
+    with pytest.raises(UnsafeArgumentError):
+        split_extra_args("-sV evil.example", allowed_prefixes=("-sV",))
+
+
+def test_split_extra_args_rejects_double_positional():
+    # `-p 1-1000 extra` — the first positional is the value of -p, the
+    # second has no preceding flag and must be rejected.
+    with pytest.raises(UnsafeArgumentError):
+        split_extra_args(
+            "-p 1-1000 evil.example",
+            allowed_prefixes=("-p",),
+            value_flag_prefixes=("-p",),
+        )
+
+
+def test_split_extra_args_inline_value_consumes():
+    # --flag=value should NOT swallow the next positional token.
+    with pytest.raises(UnsafeArgumentError):
+        split_extra_args(
+            "--top-ports=100 evil",
+            allowed_prefixes=("--top-ports",),
+            value_flag_prefixes=("--top-ports",),
+        )
 
 
 def test_header_value_rejects_crlf():
@@ -182,3 +214,67 @@ def test_session_create_rejects_bad_provider():
             authorization_token="x" * 30,
             llm_provider="evil; rm",
         )
+
+
+# ─── Codex P2: hydra rejects missing wordlist paths ───────────────────
+
+
+def test_hydra_rejects_missing_wordlist():
+    import asyncio
+    from autopen.tools.hydra import HydraTool
+
+    tool = HydraTool()
+    result = asyncio.run(
+        tool.execute(
+            {
+                "target": "10.0.0.1",
+                "service": "ssh",
+                "usernames": "admin",
+                # Looks like a path but won't exist in this test environment.
+                "passwords": "/usr/share/wordlists/does-not-exist.txt",
+            }
+        )
+    )
+    assert result.success is False
+    assert "does not exist" in result.output or "does not exist" in result.error
+
+
+# ─── Codex P2: run_session refuses terminal statuses ──────────────────
+
+
+def test_run_session_rejects_terminal_status(tmp_path):
+    """Without this guard the agent loop would fail silently in the background."""
+    import asyncio
+    from httpx import ASGITransport, AsyncClient
+
+    from autopen.api.main import create_app
+
+    app = create_app(db_url=f"sqlite:///{tmp_path}/run.db")
+
+    async def _run():
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+            create = await c.post(
+                "/api/v1/sessions",
+                json={
+                    "target": "10.0.0.1",
+                    "profile": "network",
+                    "authorization_token": "I have written authorization for this lab.",
+                },
+            )
+            sid = create.json()["session"]["id"]
+
+            # Mark the session COMPLETED out-of-band (simulating prior run).
+            from autopen.api.main import _manager
+            from autopen.state.models import SessionStatus
+
+            _manager.update_status(sid, SessionStatus.RUNNING)
+            _manager.update_status(sid, SessionStatus.COMPLETED)
+
+            resp = await c.post(
+                f"/api/v1/sessions/{sid}/run",
+                json={"llm_provider": "ollama", "llm_model": "llama3.1"},
+            )
+            assert resp.status_code == 409
+            assert "terminal" in resp.json()["detail"].lower()
+
+    asyncio.run(_run())

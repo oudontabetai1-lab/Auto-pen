@@ -19,12 +19,22 @@ class UnsafeArgumentError(ValueError):
     """Raised when an argument contains characters that could escape the intended context."""
 
 
-def split_extra_args(extra_args: str, *, allowed_prefixes: tuple[str, ...]) -> list[str]:
+def split_extra_args(
+    extra_args: str,
+    *,
+    allowed_prefixes: tuple[str, ...],
+    value_flag_prefixes: tuple[str, ...] = (),
+) -> list[str]:
     """
     Split a string of extra CLI arguments into tokens after rejecting:
       * shell metacharacters (``;``, ``&``, ``|``, backticks, ``$``, ``<``, ``>``)
       * any flag not starting with one of ``allowed_prefixes``
-      * any positional argument (everything must be a flag/value pair)
+      * any standalone positional argument — every non-flag token must
+        immediately follow a flag declared in ``value_flag_prefixes``
+        (e.g. ``-p 1-1000``). This prevents an LLM from sneaking an extra
+        nmap target past the scope guard via ``extra_args="evil.example"``.
+
+    Use ``--flag=value`` form to avoid having to declare value-flag prefixes.
 
     Returns the token list ready for :py:func:`subprocess.exec` style invocation.
     """
@@ -39,13 +49,27 @@ def split_extra_args(extra_args: str, *, allowed_prefixes: tuple[str, ...]) -> l
     except ValueError as exc:
         raise UnsafeArgumentError(f"Cannot tokenize extra_args: {exc}") from exc
 
-    # Validate every flag (tokens that start with '-') matches the allowlist.
+    expect_value = False
     for tok in tokens:
         if tok.startswith("-"):
             if not any(tok == p or tok.startswith(p) for p in allowed_prefixes):
                 raise UnsafeArgumentError(
                     f"Flag {tok!r} not in allow-list {allowed_prefixes!r}"
                 )
+            # `--flag=value` consumes its value inline.
+            if "=" in tok:
+                expect_value = False
+            else:
+                expect_value = any(
+                    tok == p or tok.startswith(p) for p in value_flag_prefixes
+                )
+        else:
+            if not expect_value:
+                raise UnsafeArgumentError(
+                    f"Positional token {tok!r} is not allowed in extra_args "
+                    "(must follow a flag declared as value-taking)"
+                )
+            expect_value = False
     return tokens
 
 

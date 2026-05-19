@@ -10,13 +10,14 @@ from autopen.security.args import UnsafeArgumentError, assert_file_path_safe
 from autopen.tools.base import BaseTool, RiskLevel, ToolResult
 
 
-def _is_file_path(value: str) -> bool:
-    """Heuristic: only treat as a file path when it actually points at a readable file.
+def _looks_like_path(value: str) -> bool:
+    """A value `looks like` a file path when it contains a directory separator."""
+    return "/" in value or "\\" in value
 
-    The previous implementation used "/" in value, which broke for usernames like
-    ``admin/test`` and unsafely accepted anything containing a slash.
-    """
-    return ("/" in value or "\\" in value) and os.path.isfile(value)
+
+def _is_file_path(value: str) -> bool:
+    """Heuristic: only treat as a file path when it actually points at a readable file."""
+    return _looks_like_path(value) and os.path.isfile(value)
 
 
 class HydraTool(BaseTool):
@@ -95,7 +96,15 @@ class HydraTool(BaseTool):
             ):
                 if val and any(c in val for c in "`$;&|\n\r"):
                     raise UnsafeArgumentError(f"{label} contains shell metacharacters: {val!r}")
-            # Wordlist paths additionally must exist on disk before we pass -L/-P.
+            # If the value clearly looks like a path (contains a slash), require
+            # that the file actually exists — otherwise hydra would silently
+            # treat e.g. "/usr/share/wordlists/rockyou.txt" as a literal -p
+            # password and run a misleading single-credential brute force.
+            for label, val in (("usernames", usernames), ("passwords", passwords)):
+                if _looks_like_path(val) and not os.path.isfile(val):
+                    raise UnsafeArgumentError(
+                        f"{label}={val!r} looks like a wordlist path but does not exist on disk"
+                    )
             if _is_file_path(usernames):
                 assert_file_path_safe(usernames)
             if _is_file_path(passwords):
