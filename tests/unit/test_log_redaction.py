@@ -255,3 +255,61 @@ def test_neighbouring_fields_survive(capture, fmt, line):
     log.error(line)
     out = _msg(fmt, buf.getvalue())
     assert "bob" in out or "10.0.0.1" in out
+
+
+@pytest.mark.parametrize("fmt", ["text", "json"])
+@pytest.mark.parametrize("via", ["message", "exception"])
+@pytest.mark.parametrize(
+    "line",
+    [
+        f"secrets:\n  password: {S}",
+        f"secret:\n  api_key: {S}",
+        f"token:\n  token: {S}",
+        f"config:\n  secrets:\n    client_secret: {S}",
+        f"password: \napi_key: {S}",
+        f"password=\ntoken = {S}",
+        f"secrets: password: {S}",
+        f"secrets: secrets: password: {S}",
+        f'secrets:\n  "password": {S}',
+        f"secrets:\n  OPENAI_API_KEY={S}",
+        f"secrets:\n  cookie: a=1; sid={S}",
+        f"password=--password {S}",
+        f"token:\n--password {S}",
+        f"password=abctoken={S}",
+    ],
+)
+def test_outer_key_does_not_swallow_inner_key(capture, fmt, via, line):
+    buf = capture(fmt)
+    if via == "message":
+        log.error(line)
+    else:
+        try:
+            raise ValueError(line)
+        except ValueError:
+            log.exception("bad config")
+    assert S not in buf.getvalue()
+
+
+@pytest.mark.parametrize("fmt", ["text", "json"])
+@pytest.mark.parametrize(
+    "line",
+    [
+        f"token\\={S}",
+        f"api_key\\: {S}",
+        f'token="abc\npassword="{S}"',
+        f"token='abc\npassword='{S}'",
+        f'token="abc\npassword=",{S}"',
+    ],
+)
+def test_backslash_separator_and_unterminated_quote(capture, fmt, line):
+    buf = capture(fmt)
+    log.error(line)
+    assert S not in buf.getvalue()
+
+
+@pytest.mark.parametrize("fmt", ["text", "json"])
+def test_quoted_value_containing_a_key_is_redacted_whole(capture, fmt):
+    buf = capture(fmt)
+    log.error(f'{{"password": "token: x {S}", "user": "bob"}}')
+    assert S not in buf.getvalue()
+    assert "bob" in buf.getvalue()
