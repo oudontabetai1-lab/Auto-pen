@@ -11,8 +11,64 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sys
 from datetime import datetime
+
+REDACTED = "[REDACTED]"
+
+# A secret value: a quoted string (plain or backslash-escaped, possibly
+# unterminated) or everything up to the next whitespace / "&".
+_VALUE = (
+    r"""(?:\\+"[^\n]*?(?:\\+"|$)"""
+    r"""|"(?:\\.|[^"\\\n])*(?:"|$)"""
+    r"""|'(?:\\.|[^'\\\n])*(?:'|$)"""
+    r"""|[^\s&]+)"""
+)
+# Closing quote of a key (if any) plus the ":" / "=" separator.
+_SEP = r"""\\*["']?[ \t]*[:=][ \t]*"""
+
+# ponytail: pattern-based, so a secret with no recognisable key or shape (a bare
+# value, a ("Header", value) tuple) is not caught. Add the shape here when one shows up.
+_PATTERNS = [
+    re.compile(p, re.IGNORECASE | re.MULTILINE)
+    for p in (
+        # URL userinfo.
+        r"(://)[^/\s?#\"']*(?=@)",
+        # Headers whose value contains spaces: take the quoted value or the whole line.
+        rf"""((?:authorization(?:[_-]token)?|cookie){_SEP})"""
+        rf"""(?!["'\\]){_VALUE}[^\n]*""",
+        rf"((?:authorization(?:[_-]token)?|cookie){_SEP}){_VALUE}",
+        # "Bearer <token>"; require a token-like shape so prose survives.
+        r"(\bbearer[ \t]+)(?=[\w.~+/=-]*[0-9._~+/=]|[\w-]{20})[\w.~+/=-]{8,}",
+        # key=value, key: value, "key": "value".
+        rf"((?:password|passwd|secret(?:[_-](?:access[_-])?key)?|token|api[_-]?key"
+        rf"|private[_-]?key){_SEP}){_VALUE}",
+        # Command-line flags with a space-separated value.
+        rf"(--(?:password|token|api-key|auth-token|cookie)[ \t]+){_VALUE}",
+        # Bare provider keys (OpenAI / Anthropic).
+        r"(\b)sk-[\w-]{16,}",
+    )
+]
+
+
+def redact(text: str) -> str:
+    """Replace secret-looking substrings of ``text`` with ``[REDACTED]``."""
+    for pattern in _PATTERNS:
+        text = pattern.sub(rf"\g<1>{REDACTED}", text)
+    return text
+
+
+class _RedactingFormatter(logging.Formatter):
+    """Redact the fully rendered line: message, args, traceback and stack."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        try:
+            return redact(super().format(record))
+        except Exception:
+            # Fail closed. Letting this reach Handler.handleError would print
+            # the raw msg and args to stderr.
+            return f"{record.levelname} {record.name}: {REDACTED}"
 
 
 class JsonFormatter(logging.Formatter):
@@ -23,10 +79,17 @@ class JsonFormatter(logging.Formatter):
             "ts": datetime.utcfromtimestamp(record.created).isoformat() + "Z",
             "level": record.levelname,
             "logger": record.name,
-            "msg": record.getMessage(),
         }
-        if record.exc_info:
-            payload["exc"] = self.formatException(record.exc_info)
+        # Redact each value before serialising so the output stays valid JSON.
+        try:
+            payload["msg"] = redact(record.getMessage())
+            if record.exc_info:
+                payload["exc"] = redact(self.formatException(record.exc_info))
+            if record.stack_info:
+                payload["stack"] = redact(self.formatStack(record.stack_info))
+        except Exception:
+            payload["msg"] = REDACTED
+            payload.pop("exc", None)
         return json.dumps(payload, ensure_ascii=False)
 
 
@@ -47,7 +110,7 @@ def configure_logging(level: str = "INFO", fmt: str = "text") -> None:
         handler.setFormatter(JsonFormatter())
     else:
         handler.setFormatter(
-            logging.Formatter(
+            _RedactingFormatter(
                 fmt="%(asctime)s %(levelname)s %(name)s: %(message)s",
                 datefmt="%Y-%m-%dT%H:%M:%S",
             )
