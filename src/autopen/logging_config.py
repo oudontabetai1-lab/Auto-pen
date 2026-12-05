@@ -17,16 +17,18 @@ from datetime import datetime
 
 REDACTED = "[REDACTED]"
 
-# A secret value: a quoted string (plain or backslash-escaped, possibly
-# unterminated) or everything up to the next whitespace / "&".
+# A secret value. Only a closed quoted string without backslashes has a known end.
+# Anything else that opens a quote or a container (escaped or nested quotes, lists,
+# unterminated strings) is redacted to the end of the line: guessing where it
+# closes would leak the tail. Otherwise: up to the next whitespace / "&".
 _VALUE = (
-    r"""(?:\\+"[^\n]*?(?:\\+"|$)"""
-    r"""|"(?:\\.|[^"\\\n])*(?:"|$)"""
-    r"""|'(?:\\.|[^'\\\n])*(?:'|$)"""
+    r'(?:"[^"\\]*"'
+    r"""|'[^'\\]*'"""
+    r"""|\\*(?!\[REDACTED\])["'\[{][^\n]*"""
     r"""|[^\s&]+)"""
 )
-# Closing quote of a key (if any) plus the ":" / "=" separator.
-_SEP = r"""\\*["']?[ \t]*[:=][ \t]*"""
+# Closing quote of a key (if any) plus the ":" / "=" separator, plain or URL-encoded.
+_SEP = r"""(?:\\*["']|%22|%27)?[ \t]*(?:[:=]|%3[AD])\s*"""
 
 # ponytail: pattern-based, so a secret with no recognisable key or shape (a bare
 # value, a ("Header", value) tuple) is not caught. Add the shape here when one shows up.
@@ -34,18 +36,19 @@ _PATTERNS = [
     re.compile(p, re.IGNORECASE | re.MULTILINE)
     for p in (
         # URL userinfo.
-        r"(://)[^/\s?#\"']*(?=@)",
+        r"(://)[^/\s?#\"]*(?=@)",
         # Headers whose value contains spaces: take the quoted value or the whole line.
-        rf"""((?:authorization(?:[_-]token)?|cookie){_SEP})"""
+        rf"""((?:authorization(?:[_-]token)?|cookies?){_SEP})"""
         rf"""(?!["'\\]){_VALUE}[^\n]*""",
-        rf"((?:authorization(?:[_-]token)?|cookie){_SEP}){_VALUE}",
+        rf"((?:authorization(?:[_-]token)?|cookies?){_SEP}){_VALUE}",
         # "Bearer <token>"; require a token-like shape so prose survives.
-        r"(\bbearer[ \t]+)(?=[\w.~+/=-]*[0-9._~+/=]|[\w-]{20})[\w.~+/=-]{8,}",
+        r"(\bbearer(?:\s|%20)+)(?=[\w.~+/=-]*[0-9._~+/=]|[\w-]{20})[\w.~+/=-]{8,}",
         # key=value, key: value, "key": "value".
-        rf"((?:password|passwd|secret(?:[_-](?:access[_-])?key)?|token|api[_-]?key"
-        rf"|private[_-]?key){_SEP}){_VALUE}",
+        # No plural "tokens": it would hide usage counters such as prompt_tokens.
+        rf"((?:passwords?|passwds?|secrets?(?:[_-](?:access[_-])?keys?)?|token|api[_-]?keys?"
+        rf"|private[_-]?keys?){_SEP}){_VALUE}",
         # Command-line flags with a space-separated value.
-        rf"(--(?:password|token|api-key|auth-token|cookie)[ \t]+){_VALUE}",
+        rf"(--(?:passwords?|token|api-key|auth-token|cookies?)[ \t]+){_VALUE}",
         # Bare provider keys (OpenAI / Anthropic).
         r"(\b)sk-[\w-]{16,}",
     )

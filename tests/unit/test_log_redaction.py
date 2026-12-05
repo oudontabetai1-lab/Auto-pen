@@ -174,3 +174,84 @@ def test_redaction_failure_fails_closed(capture, monkeypatch, fmt):
     log.error("password=%s", S)
     assert S not in buf.getvalue()
     assert "[REDACTED]" in _msg(fmt, buf.getvalue())
+
+
+def _log_tool_args(args: str) -> None:
+    # Same shape as the malformed tool_call warnings in llm/openai.py and llm/ollama.py.
+    log.error("Dropping malformed tool_call from %s: %s — args=%r", "m", "bad JSON", args)
+
+
+@pytest.mark.parametrize("fmt", ["text", "json"])
+@pytest.mark.parametrize(
+    "args",
+    [
+        f"passwords={S}",
+        f"passwords: {S}",
+        f"{{'passwords': '{S}'}}",
+        f'{{"passwords": "{S},other", ',
+        f'{{"passwords": ["{S}"',
+        f'{{"passwords": ["a", "{S}"]',
+        f'{{"cookies": "{S}", ',
+        f"--passwords {S}",
+    ],
+)
+def test_plural_keys_in_tool_args(capture, fmt, args):
+    buf = capture(fmt)
+    _log_tool_args(args)
+    assert S not in buf.getvalue()
+    assert "[REDACTED]" in _msg(fmt, buf.getvalue())
+
+
+@pytest.mark.parametrize("fmt", ["text", "json"])
+@pytest.mark.parametrize(
+    "args",
+    [
+        f'{{"cookie": "a=\\"x\\"; sid={S}", ',
+        f'{{"password": "ab\\"{S}", ',
+        f'{{"password": "ab\'\\"{S}", ',
+        json.dumps({"b": json.dumps({"password": f'ab"{S}'})}),
+        json.dumps({"b": json.dumps({"cookie": f'a="x"; sid={S}'})}),
+    ],
+)
+def test_escaped_quotes_in_tool_args(capture, fmt, args):
+    buf = capture(fmt)
+    _log_tool_args(args)
+    assert S not in buf.getvalue()
+    assert "[REDACTED]" in _msg(fmt, buf.getvalue())
+
+
+@pytest.mark.parametrize("fmt", ["text", "json"])
+@pytest.mark.parametrize(
+    "line",
+    [
+        f"https://user:p'{S}@example.invalid/",
+        f"cb?next=access_token%3D{S}",
+        f"q=%7B%22token%22%3A%22{S}%22%7D",
+        f"h=Bearer%20{S}",
+        f"password:\n  {S}",
+        f"Bearer\n{S}",
+        f'{{\n  "token":\n  "{S}"\n}}',
+        f'password="first\n{S}"',
+        f'{{"token": ["a", "{S}"]}}',
+        f'{{"token": {{"value": "{S}"}}}}',
+    ],
+)
+def test_encoded_and_multiline_secrets(capture, fmt, line):
+    buf = capture(fmt)
+    log.error(line)
+    assert S not in buf.getvalue()
+
+
+@pytest.mark.parametrize("fmt", ["text", "json"])
+@pytest.mark.parametrize(
+    "line",
+    [
+        '{"token": "x", "user": "bob"}',
+        "{'passwords': 'x', 'target': '10.0.0.1'}",
+    ],
+)
+def test_neighbouring_fields_survive(capture, fmt, line):
+    buf = capture(fmt)
+    log.error(line)
+    out = _msg(fmt, buf.getvalue())
+    assert "bob" in out or "10.0.0.1" in out
