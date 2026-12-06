@@ -8,6 +8,7 @@ import logging
 import time
 
 import pytest
+import yaml
 
 from autopen.logging_config import configure_logging, redact
 
@@ -368,3 +369,54 @@ def test_long_lines_stay_linear(unit):
     started = time.perf_counter()
     redact(unit * 20000 + " z")
     assert time.perf_counter() - started < 1.0  # quadratic matching takes several seconds
+
+
+def _dump(**tree) -> str:
+    return yaml.safe_dump(tree, default_flow_style=False)
+
+
+# A quote that follows the closing quote of a value is part of that value:
+# yaml doubles quotes inside single-quoted strings, Python writes triple quotes.
+_DOUBLED = [
+    ("yaml, authorization under secrets", _dump(secrets={"authorization": f"a: 'b {S}", "host": "example.invalid"})),
+    ("yaml, cookie under token", _dump(token={"cookie": f"sid='{S}'; x", "host": "example.invalid"})),
+    ("yaml, authorization under secrets, long", _dump(secrets={"authorization": f"it's '{S}'"}, host="example.invalid")),
+    ("yaml, password", _dump(password=f"ab'{S}", host="example.invalid")),
+    ("secrets: authorization: three quotes", f'secrets: authorization: """{S}"\nhost: example.invalid'),
+    ("secrets: authorization: closed three quotes", f'secrets: authorization: """{S}"""\nhost: example.invalid'),
+    ("token: cookie: three quotes", f"token: cookie: '''{S}'''\nhost: example.invalid"),
+    ("password, doubled single", f"password='ab''{S}'\nhost: example.invalid"),
+    ("password, doubled double", f'password="ab""{S}"\nhost: example.invalid'),
+    ("password, three double", f'password="""{S}"""\nhost: example.invalid'),
+]
+
+
+@pytest.mark.parametrize("fmt", ["text", "json"])
+@pytest.mark.parametrize("name,line", _DOUBLED, ids=[n for n, _ in _DOUBLED])
+def test_doubled_and_triple_quotes(capture, fmt, name, line):
+    buf = capture(fmt)
+    log.error(line)
+    out = _msg(fmt, buf.getvalue())
+    assert S not in buf.getvalue()
+    assert "[REDACTED]" in out
+    assert "host: example.invalid" in out  # the next line is not secret
+
+
+@pytest.mark.parametrize("fmt", ["text", "json"])
+@pytest.mark.parametrize(
+    "line",
+    [
+        '{"password": "x", "user": "bob"}',
+        "{'password': 'x', 'user': 'bob'}",
+        'password="x" user=bob',
+        'password="x"\nuser=bob',
+        'name="a" id="b" token="x" user=bob',
+        'msg="say ""hi""" user=bob',  # quotes elsewhere on the line are not a secret
+    ],
+)
+def test_quotes_after_a_value_do_not_hide_neighbours(capture, fmt, line):
+    buf = capture(fmt)
+    log.error(line)
+    out = _msg(fmt, buf.getvalue())
+    assert "user" in out and "bob" in out
+    assert ("say" not in line) or 'msg="say ""hi"""' in out

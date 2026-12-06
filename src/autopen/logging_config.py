@@ -33,8 +33,11 @@ _SEP = r"""(?:\\*["']|\\+|%22|%27)?[ \t]*(?:[:=]|%3[AD])\s*"""
 # unterminated strings) is redacted to the end of the line: guessing where it
 # closes would leak the tail. Otherwise: up to the next whitespace / "&".
 _VALUE = (
+    # a closed string followed by another quote (``'a''b'``, ``"""x"""``): the quotes
+    # are doubled inside one value, so take the rest of the line
+    r"""(?:(?:"[^"\\\n]*"|'[^'\\\n]*')(?=["'])[^\n]*"""
     # a closed string, plus any word glued to its closing quote
-    r"""(?:(?:"[^"\\\n]*"|'[^'\\\n]*')[^\s&,)}\]"']*"""
+    r"""|(?:"[^"\\\n]*"|'[^'\\\n]*')[^\s&,)}\]"']*"""
     r'|"[^"\\]*"[^\n]*'
     r"""|'[^'\\]*'[^\n]*"""
     r"""|\\*["'\[{][^\n]*"""
