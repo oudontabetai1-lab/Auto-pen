@@ -27,58 +27,147 @@ _KEY = (
 _FLAG = r"--(?:passwords?|token|api-key|auth-token|cookies?)"
 # Closing quote of a key (if any) plus the ":" / "=" separator, plain or URL-encoded.
 _SEP = r"""(?:\\*["']|\\+|%22|%27)?[ \t]*(?:[:=]|%3[AD])\s*"""
-# Further secret keys or flags sitting where the value should be ("secrets:\n
-# password: x"). Redact through them, or the outer key eats the inner key's name
-# and leaves the real value behind. A quoted key must close its quote, so that a
-# quoted value which merely mentions a key is still taken whole.
-_NESTED = (
-    rf"""(?:(?:(?:\\*["'][\w.-]*?(?:{_KEY}|{_HEADER_KEY})\\*["']"""
-    rf"""|[\w.-]*?(?:{_KEY}|{_HEADER_KEY}))[ \t]*[:=]\s*"""
-    rf"""|{_FLAG}[ \t=]+))*"""
-)
 # A secret value. Only a closed quoted string without backslashes has a known end
 # (if it spans lines, the quote may belong to a later key, so take that whole line).
 # Anything else that opens a quote or a container (escaped or nested quotes, lists,
 # unterminated strings) is redacted to the end of the line: guessing where it
 # closes would leak the tail. Otherwise: up to the next whitespace / "&".
 _VALUE = (
-    _NESTED
-    + r'(?:"[^"\\\n]*"'
-    + r"""|'[^'\\\n]*'"""
-    + r'|"[^"\\]*"[^\n]*'
-    + r"""|'[^'\\]*'[^\n]*"""
-    + r"""|\\*(?!\[REDACTED\])["'\[{][^\n]*"""
-    + r"""|[^\s&]+)"""
+    # a closed string, plus any word glued to its closing quote
+    r"""(?:(?:"[^"\\\n]*"|'[^'\\\n]*')[^\s&,)}\]"']*"""
+    r'|"[^"\\]*"[^\n]*'
+    r"""|'[^'\\]*'[^\n]*"""
+    r"""|\\*["'\[{][^\n]*"""
+    r"""|[^\s&]+)"""
 )
+
+
+# Bare provider keys (OpenAI / Anthropic).
+_PROVIDER_KEY = re.compile(r"\bsk-[\w-]{16,}", re.IGNORECASE)
+
+
+# A value starting like this may run further than the next whitespace / "&".
+_OPENER = re.compile(r"""\\*["'\[{]""")
+
+
+def _rule(prefix: str, value: str, header: bool = False) -> tuple[re.Pattern, re.Pattern, bool]:
+    return re.compile(prefix, re.IGNORECASE), re.compile(value, re.IGNORECASE), header
+
 
 # ponytail: pattern-based, so a secret with no recognisable key or shape (a bare
 # value, a ("Header", value) tuple) is not caught. Add the shape here when one shows up.
-_PATTERNS = [
-    re.compile(p, re.IGNORECASE | re.MULTILINE)
-    for p in (
-        # URL userinfo.
-        r"(://)[^/\s?#\"]*(?=@)",
-        # Headers whose value contains spaces: take the quoted value or the whole line.
-        rf"({_HEADER_KEY}{_SEP})"
-        rf"""(?!["'\\]){_VALUE}[^\n]*""",
-        rf"({_HEADER_KEY}{_SEP}){_VALUE}",
-        # "Bearer <token>"; require a token-like shape so prose survives.
-        r"(\bbearer(?:\s|%20)+)(?=[\w.~+/=-]*[0-9._~+/=]|[\w-]{20})[\w.~+/=-]{8,}",
-        # key=value, key: value, "key": "value".
-        rf"({_KEY}{_SEP}){_VALUE}",
-        # Command-line flags with a space-separated value.
-        rf"({_FLAG}[ \t]+){_VALUE}",
-        # Bare provider keys (OpenAI / Anthropic).
-        r"(\b)sk-[\w-]{16,}",
-    )
+# (what introduces a secret, the secret itself, is it a header)
+_RULES = [
+    # URL userinfo.
+    _rule(r"://", r"""[^/\s?#"]*(?=@)"""),
+    # Headers: their unquoted values contain spaces, so they take the whole line.
+    _rule(_HEADER_KEY + _SEP, _VALUE, header=True),
+    # "Bearer <token>"; require a token-like shape so prose survives.
+    _rule(r"\bbearer(?:\s|%20)+", r"(?=[\w.~+/=-]*[0-9._~+/=]|[\w-]{20})[\w.~+/=-]{8,}"),
+    # key=value, key: value, "key": "value".
+    _rule(_KEY + _SEP, _VALUE),
+    # Command-line flags with a space-separated value.
+    _rule(_FLAG + r"[ \t]+", _VALUE),
 ]
+
+
+def _secret_spans(text: str, values: str) -> list[tuple[int, int]]:
+    """Locate every secret: what introduces it in ``text``, its extent in ``values``.
+
+    All rules are matched against the same, unsubstituted text.
+
+    Each key gets its own value even when an earlier key already took that key's
+    name as *its* value (``secrets: (password: x)``). Substituting one match at a
+    time would lose the inner key and leave ``x`` behind.
+    """
+    hits = sorted(
+        (m.start(), m.end(), value, header)
+        for prefix, value, header in _RULES
+        # The second look is only for keys and flags (the rules taking a _VALUE).
+        if values is text or value.pattern == _VALUE
+        for m in prefix.finditer(text)
+    )
+    spans = [m.span() for m in _PROVIDER_KEY.finditer(values)]
+    header_end = line_end = covered = 0  # reach of: a header, a whole-line span, any span
+    for start, begin, value, header in hits:
+        head = values[begin : begin + 1]
+        quoted = head in ('"', "'")
+        # Skip values that cannot add anything, so that long lines stay linear. Inside
+        # a line already redacted to its end, only a quote closing on a later line can.
+        if begin < line_end and not (quoted and values.find(head, begin + 1) > line_end):
+            continue
+        # Likewise a bare word inside a span that already ends where words end.
+        if (
+            value.pattern == _VALUE
+            and begin < covered
+            and not (header and head != "\\")
+            and not _OPENER.match(values, begin)
+            and (covered == len(values) or values[covered].isspace() or values[covered] == "&")
+        ):
+            continue
+        match = value.match(values, begin)
+        if not match:
+            continue
+        end = match.end()
+        if start < header_end or (header and not quoted and head != "\\"):
+            newline = values.find("\n", end)
+            end = len(values) if newline < 0 else newline
+            header_end = max(header_end, end)
+        if end == len(values) or values[end] == "\n":
+            line_end = max(line_end, end)
+        covered = max(covered, end)
+        spans.append((begin, end))
+    return sorted(spans)
+
+
+def _merge(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Join overlapping or touching spans. ``spans`` must be sorted."""
+    merged: list[tuple[int, int]] = []
+    for begin, end in spans:
+        if merged and begin <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((begin, end))
+    return merged
+
+
+# A quoted string with only a glued word after it (the group is its closing quote).
+_GLUED = re.compile(r"""["'][^"'\\\n]*(["'])(?=[^"']*\Z)""")
+
+
+def _blank(text: str, spans: list[tuple[int, int]]) -> str:
+    """Overwrite ``spans`` with filler, keeping offsets and the quotes at their edges."""
+    out: list[str] = []
+    done = 0
+    for begin, end in spans:
+        chunk = text[begin:end]
+        filled = ["x"] * len(chunk)
+        if chunk[:1] in ("\"", "'"):
+            filled[0] = chunk[0]
+            glued = _GLUED.match(chunk)
+            if len(chunk) > 1 and chunk[-1] == chunk[0]:
+                filled[-1] = chunk[0]
+            elif glued and glued[1] == chunk[0]:
+                filled[glued.start(1)] = chunk[0]
+        out += (text[done:begin], "".join(filled))
+        done = end
+    out.append(text[done:])
+    return "".join(out)
 
 
 def redact(text: str) -> str:
     """Replace secret-looking substrings of ``text`` with ``[REDACTED]``."""
-    for pattern in _PATTERNS:
-        text = pattern.sub(rf"\g<1>{REDACTED}", text)
-    return text
+    spans = _merge(_secret_spans(text, text))
+    # Look once more with those secrets blanked: a "&" or a stray quote inside one
+    # can cut short the value of a key in front of it (``token://a&b@host``).
+    spans = _merge(sorted(spans + _secret_spans(text, _blank(text, spans))))
+    out: list[str] = []
+    done = 0
+    for begin, end in spans:
+        out += (text[done:begin], REDACTED)
+        done = end
+    out.append(text[done:])
+    return "".join(out)
 
 
 class _RedactingFormatter(logging.Formatter):

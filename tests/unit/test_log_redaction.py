@@ -5,10 +5,11 @@ from __future__ import annotations
 import io
 import json
 import logging
+import time
 
 import pytest
 
-from autopen.logging_config import configure_logging
+from autopen.logging_config import configure_logging, redact
 
 S = "dummyS3cretValue9f2a"
 
@@ -53,6 +54,7 @@ SAFE_LINES = [
     "password reset requested",
     "OPENAI_API_KEY is empty",
     "using provider sk-local",
+    "queued task-0123456789abcdef0123",
 ]
 
 
@@ -313,3 +315,52 @@ def test_quoted_value_containing_a_key_is_redacted_whole(capture, fmt):
     log.error(f'{{"password": "token: x {S}", "user": "bob"}}')
     assert S not in buf.getvalue()
     assert "bob" in buf.getvalue()
+
+
+@pytest.mark.parametrize("fmt", ["text", "json"])
+@pytest.mark.parametrize(
+    "line,kept",
+    [
+        # A flag in the middle of a value word.
+        (f"passwords=a--password {S} user=bob", "user=bob"),
+        (f"secrets=x--password {S} user=bob", "user=bob"),
+        (f"token:\na--password {S}\nuser=bob", "user=bob"),
+        (f"password=a--password {S} user=bob", "user=bob"),
+        (f"passwords://--password  {S} user=bob", "user=bob"),
+        (f"secrets://--token {S} user=bob", "user=bob"),
+        # An inner key behind characters that are not part of a plain key name.
+        (f"secrets:\n  smtp/password: {S}\n  host: example.invalid", "host: example.invalid"),
+        (f'secrets:\n  smtp/password: "{S} x"\n  host: example.invalid', "host: example.invalid"),
+        (f"token:\n  smtp/password: {S}\n  host: example.invalid", "host: example.invalid"),
+        # A quoted inner key containing a space.
+        (f'secrets:\n  "db password": {S}\n  host: example.invalid', "host: example.invalid"),
+        (f'secrets:\n  "db password": "{S} x", "user": "bob"', '"user": "bob"'),
+        # An inner key behind punctuation.
+        (f"secrets: (password: {S}) user=bob", "user=bob"),
+        (f"secrets: !vault|password: {S} user=bob", "user=bob"),
+        # Userinfo is removed first, so a key before it still sees one unbroken value.
+        (f"token://a&b@{S} user=bob", "user=bob"),
+        # A quote opened inside an already redacted line still closes on a later one.
+        (f'token=[ password="a\n{S}"\nuser=bob', "user=bob"),
+        # Text glued to the closing quote of a value belongs to it.
+        (f'password="ab"{S} user=bob', "user=bob"),
+        # A header inside another key's value still takes its whole line.
+        (f"token=cookie:a b; sid={S}\nuser=bob", "user=bob"),
+        # A header value keeps swallowing its line through nested keys.
+        (f"cookie:\n password:\n a; sid={S}\nuser=bob", "user=bob"),
+    ],
+)
+def test_value_shapes_that_hide_the_next_key(capture, fmt, line, kept):
+    buf = capture(fmt)
+    log.error(line)
+    out = _msg(fmt, buf.getvalue())
+    assert S not in buf.getvalue()
+    assert "[REDACTED]" in out
+    assert kept in out
+
+
+@pytest.mark.parametrize("unit", ["token=", "token=a://", "://token=", "cookie:\\", "Bearer%20"])
+def test_long_lines_stay_linear(unit):
+    started = time.perf_counter()
+    redact(unit * 20000 + " z")
+    assert time.perf_counter() - started < 1.0  # quadratic matching takes several seconds
