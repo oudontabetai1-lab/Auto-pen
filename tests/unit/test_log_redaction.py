@@ -346,6 +346,10 @@ def test_quoted_value_containing_a_key_is_redacted_whole(capture, fmt):
         (f'password="ab"{S} user=bob', "user=bob"),
         # A header inside another key's value still takes its whole line.
         (f"token=cookie:a b; sid={S}\nuser=bob", "user=bob"),
+        # A header starting inside an already redacted line still hands its reach on.
+        (f"token=[x] cookie: password:\n abc; sid={S}\nuser=bob", "user=bob"),
+        (f"--password cookie:password:\n abc; sid={S}\nuser=bob", "user=bob"),
+        (f'secret: "oops cookie: password:\n abc; sid={S}\nuser=bob', "user=bob"),
         # A header value keeps swallowing its line through nested keys.
         (f"cookie:\n password:\n a; sid={S}\nuser=bob", "user=bob"),
     ],

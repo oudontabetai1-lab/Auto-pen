@@ -95,6 +95,8 @@ def _secret_spans(text: str, values: str) -> list[tuple[int, int]]:
         # Skip values that cannot add anything, so that long lines stay linear. Inside
         # a line already redacted to its end, only a quote closing on a later line can.
         if begin < line_end and not (quoted and values.find(head, begin + 1) > line_end):
+            if header and not quoted and head != "\\":  # its nested keys still inherit
+                header_end = max(header_end, line_end)
             continue
         # Likewise a bare word inside a span that already ends where words end.
         if (
